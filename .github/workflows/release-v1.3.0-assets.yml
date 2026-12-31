@@ -1,0 +1,64 @@
+name: Upload v1.3.0 release assets
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  upload:
+    if: github.repository == 'wangDvp/MarkView'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch the verified release commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init release-source
+          git -C release-source remote add origin https://github.com/wangDvp/MarkView.git
+          git -C release-source fetch --depth=1 origin refs/tags/v1.3.0
+          git -C release-source checkout --detach FETCH_HEAD
+          test "$(git -C release-source rev-parse HEAD)" = 05b38077f837e309b8d448a9a83e31220e74986f
+
+      - name: Package and compare with the local release checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-source
+          python3 scripts/package-release.py --output ../release-artifacts
+          cd ../release-artifacts
+          sha256sum --check <<'CHECKSUMS'
+          b1edf33a8f378b951de28fe57af52bba30e827fcef5135b0558b36f4ea76c3c4  MarkView-v1.3.0.zip
+          efc1c472a1ea09a274c343cbfc5e6429a6987993ddd466bc5b66dc87293fa924  MarkView-v1.3.0-source.zip
+          CHECKSUMS
+
+      - name: Upload only missing verified assets to the existing draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          python3 - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import subprocess
+          repository = 'wangDvp/MarkView'
+          endpoint = f'repos/{repository}/releases/505196303'
+          release = json.loads(subprocess.check_output(['gh', 'api', endpoint]))
+          assert release['draft'] and release['tag_name'] == 'v1.3.0'
+          assert release['target_commitish'] == '05b38077f837e309b8d448a9a83e31220e74986f'
+          existing = {asset['name']: asset for asset in release['assets']}
+          for name in ('MarkView-v1.3.0.zip', 'MarkView-v1.3.0-source.zip', 'SHA256SUMS.txt'):
+              file = Path(name)
+              digest = 'sha256:' + hashlib.sha256(file.read_bytes()).hexdigest()
+              if name in existing:
+                  asset = existing[name]
+                  assert asset['state'] == 'uploaded' and asset['size'] == file.stat().st_size
+                  assert asset['digest'] == digest
+              else:
+                  subprocess.run(['gh', 'release', 'upload', 'v1.3.0', name, '--repo', repository], check=True)
+          PY
