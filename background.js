@@ -1,7 +1,7 @@
 /* Service worker: routes the Ctrl+M command to the active tab or the standalone picker. */
 'use strict';
 
-importScripts('native-bridge.js');
+importScripts('native-bridge.js', 'image-reader.js');
 
 const PREVIEW_PAGE = 'preview.html';
 const SESSION_KEY = 'previewTabId';
@@ -46,6 +46,10 @@ chrome.runtime.onInstalled.addListener(() => {
 async function handleMessage(message, sender) {
   const type = message && message.type;
 
+  if (type === 'MD_WORD_LOCAL_IMAGE') {
+    return readWordImage(message.url, sender).catch(() => ({ ok: false }));
+  }
+
   if (type === 'MD_NATIVE_PREPARE' || type === 'MD_NATIVE_SAVE') {
     return globalThis.MDPNativeBridge.handle(message, sender);
   }
@@ -80,6 +84,30 @@ async function handleMessage(message, sender) {
   }
 
   return { ok: false, error: 'unknown-message' };
+}
+
+async function readWordImage(url, sender) {
+  if (sender.id !== chrome.runtime.id || sender.frameId !== 0 || !sender.documentId ||
+      !Number.isInteger(sender.tab?.id) || typeof url !== 'string') return { ok: false };
+  // Derive the directory from Chrome's sender, never a base supplied by the document.
+  const source = new URL(sender.url);
+  if (source.protocol !== 'file:' || source.host || !/\.(md|markdown)$/i.test(source.pathname)) return { ok: false };
+  const image = new URL(url);
+  image.search = '';
+  image.hash = '';
+  if (!image.href.startsWith(new URL('.', source).href) || /\/\/|%(?:00|2f|5c)/i.test(image.pathname) ||
+      !/\.(png|jpe?g|gif|webp|avif|bmp|ico)$/i.test(image.pathname)) return { ok: false };
+
+  const blob = await globalThis.MDPReadImage(image.href);
+  if (!blob.type.startsWith('image/')) return { ok: false };
+  // Chrome extension messages use JSON, so a Blob cannot be sent directly.
+  const reader = new FileReader();
+  const dataUrl = await new Promise((resolve, reject) => {
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+  return { ok: true, dataUrl };
 }
 
 async function togglePreview() {

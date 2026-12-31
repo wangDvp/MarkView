@@ -48,9 +48,12 @@ function edit() {
   cli('wait', '--fn', `!${shadow}?.querySelector('[data-action=edit]').disabled`);
   const state=editorState(); assert.ok(state.editing, JSON.stringify(state));
 }
-function saved() {
+function saved(heading) {
   cli('wait', '--fn', `!${shadow}?.querySelector('[data-action=save]').disabled`);
-  const state=editorState(); assert.equal(state.status, '已保存', JSON.stringify(state));
+  const state = editorState();
+  assert.equal(state.status, '已保存', JSON.stringify(state));
+  assert.equal(state.editing, false, 'Successful save returns to single-pane preview');
+  assert.equal(evaluate(`${shadow}.querySelector('.mdp-markdown h1').textContent`), JSON.stringify(heading));
 }
 function open(file) {
   cli('open', pathToFileURL(file).href);
@@ -83,12 +86,13 @@ try {
   edit();
   assert.ok((await fs.readFile(file, 'utf8')).includes('原始正文'), 'Entering edit must not write');
   fill('# 点击保存直接覆盖\n\n无需再次选文件。');
-  click('保存'); saved();
+  click('保存'); saved('点击保存直接覆盖');
   assert.equal(await fs.readFile(file, 'utf8'), '# 点击保存直接覆盖\r\n\r\n无需再次选文件。');
   assert.equal((await fs.stat(file)).mode & 0o777, 0o640);
   console.log('PASS native full chain writes the exact Unicode/space/# path without a file chooser');
+  edit();
   fill('# 快捷键第二次保存');
-  cli('press', 'Control+s'); saved();
+  cli('press', 'Control+s'); saved('快捷键第二次保存');
   assert.equal(await fs.readFile(file, 'utf8'), '# 快捷键第二次保存');
   open(file);
   assert.equal(evaluate(`${shadow}.querySelector('.mdp-markdown h1').textContent`), '"快捷键第二次保存"');
@@ -99,25 +103,28 @@ try {
   cli('wait', '--fn', `${shadow}?.querySelector('.mdp-editor-notice').textContent.includes('其他程序')`);
   assert.equal(await fs.readFile(file, 'utf8'), '# 外部程序修改');
   assert.equal(evaluate(`${shadow}.querySelector('.mdp-save-status').textContent`), '"未保存"');
+  assert.equal(editorState().editing, true);
   console.log('PASS shortcut persistence, refresh readback and real external-edit conflict protection');
   // Moving to another fixture uses the browser's ordinary discard confirmation.
   await fs.writeFile(utf16, Buffer.concat([Buffer.from([255, 254]), Buffer.from('# UTF16 原文\r\n', 'utf16le')]));
   open(utf16);
   const unchanged = await fs.readFile(utf16);
-  click('保存'); saved();
+  click('保存'); saved('UTF16 原文');
   assert.deepEqual(await fs.readFile(utf16), unchanged, 'Saving pure preview must preserve original encoding');
   edit();
-  fill('# UTF16 写回\n'); click('保存'); saved();
+  fill('# UTF16 写回\n'); click('保存'); saved('UTF16 写回');
   assert.deepEqual(await fs.readFile(utf16), Buffer.concat([Buffer.from([255, 254]), Buffer.from('# UTF16 写回\r\n', 'utf16le')]));
   console.log('PASS real native save preserves UTF-16 BOM and CRLF');
+  edit();
   fill('# 助手故障时保留草稿');
   await fs.rename(launcher, launcher + '.off');
   click('保存');
   cli('wait', '--fn', `${shadow}?.querySelector('.mdp-editor-notice').textContent.includes('未连接')`);
   assert.equal(evaluate(`${shadow}.querySelector('.mdp-save-status').textContent`), '"未保存"');
+  assert.equal(editorState().editing, true);
   assert.ok((await fs.readFile(utf16)).includes(Buffer.from('UTF16 写回', 'utf16le')));
   await fs.rename(launcher + '.off', launcher);
-  click('保存'); saved();
+  click('保存'); saved('助手故障时保留草稿');
   assert.ok((await fs.readFile(utf16)).includes(Buffer.from('助手故障时保留草稿', 'utf16le')));
   console.log('PASS native host failure preserves draft and retry succeeds');
 } finally {

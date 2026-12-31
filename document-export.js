@@ -5,6 +5,9 @@
   const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
   const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
   const XML = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  const WORD_PAGE_WIDTH = 11906;
+  const WORD_PAGE_MARGIN = 1134;
+  const WORD_CONTENT_WIDTH = WORD_PAGE_WIDTH - WORD_PAGE_MARGIN * 2;
   const xml = (value) => String(value).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g, '')
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
 
@@ -23,30 +26,6 @@
     anchor.click();
     anchor.remove();
     setTimeout(() => URL.revokeObjectURL(url), 60000);
-  }
-
-  async function readImage(url) {
-    const limit = 5 * 1024 * 1024;
-    const response = await fetch(url, {
-      signal: AbortSignal.timeout(8000), credentials: 'omit', referrerPolicy: 'no-referrer',
-    });
-    if (!response.ok || Number(response.headers.get('content-length')) > limit || !response.body) throw new Error('image size');
-    const reader = response.body.getReader();
-    const chunks = [];
-    let size = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.byteLength;
-        if (size > limit) {
-          await reader.cancel();
-          throw new Error('image size');
-        }
-        chunks.push(value);
-      }
-    } finally { reader.releaseLock(); }
-    return new Blob(chunks, { type: response.headers.get('content-type') || 'application/octet-stream' });
   }
 
   const crcTable = new Uint32Array(256).map((_, index) => {
@@ -112,6 +91,14 @@
     const root = article.cloneNode(true);
     root.querySelectorAll('.mdp-code-head, .mdp-task-box').forEach((node) => node.remove());
     const { missingDiagrams } = await globalThis.MDPReview.prepareExport(root);
+    const tables = new Map([...root.querySelectorAll('table')].map((table) => {
+      const rows = [...table.rows];
+      const columns = rows.reduce((count, row) => Math.max(count, row.cells.length), 1);
+      const columnWidth = Math.floor(WORD_CONTENT_WIDTH / columns);
+      // Keep room for an 11 pt character when the table has narrow columns.
+      const padding = Math.min(108, Math.max(0, Math.floor((columnWidth - 220) / 2)));
+      return [table, { rows, columns, columnWidth, padding }];
+    }));
     const files = [];
     const relations = [];
     const imageRuns = new Map();
@@ -129,8 +116,15 @@
         if (Date.now() > imageDeadline) throw new Error('image timeout');
         const src = new URL(image.getAttribute('src'), document.baseURI);
         if (!['https:', 'http:', 'data:', 'blob:', 'file:'].includes(src.protocol)) throw new Error('image URL');
-        const blob = await readImage(src.href);
-        if (blob.size > 5 * 1024 * 1024 || imageBytes + blob.size > 20 * 1024 * 1024) throw new Error('image size');
+        let url = src.href;
+        if (src.protocol === 'file:') {
+          if (location.protocol !== 'file:') throw new Error('image URL');
+          const result = await chrome.runtime.sendMessage({ type: 'MD_WORD_LOCAL_IMAGE', url });
+          if (!result?.ok) throw new Error('local image');
+          url = result.dataUrl;
+        }
+        const blob = await globalThis.MDPReadImage(url);
+        if (imageBytes + blob.size > 20 * 1024 * 1024) throw new Error('image size');
         const bitmap = await createImageBitmap(blob);
         try {
           if (!bitmap.width || !bitmap.height || bitmap.width * bitmap.height > 16000000) throw new Error('image dimensions');
@@ -145,16 +139,22 @@
           const id = imageRuns.size + 1;
           files.push([`word/media/image${id}.png`, new Uint8Array(await png.arrayBuffer())]);
           const rid = relationship('image', `media/image${id}.png`);
+          const cell = image.closest('td, th');
+          const table = tables.get(cell?.closest('table'));
+          // A CSS pixel is 15 twips at the export's 96 DPI.
+          const maxWidth = table ? Math.min(600, (table.columnWidth - table.padding * 2) / 15) : 600;
           const displayScale = image.hasAttribute('data-mdp-diagram')
-            ? Math.min(1, image.width / canvas.width, 600 / canvas.width, 900 / canvas.height)
-            : Math.min(1, 600 / canvas.width);
+            ? Math.min(1, image.width / canvas.width, maxWidth / canvas.width, 900 / canvas.height)
+            : Math.min(1, maxWidth / canvas.width, table ? 900 / canvas.height : 1);
           const width = Math.round(canvas.width * displayScale * 9525);
           const height = Math.round(width * canvas.height / canvas.width);
           imageRuns.set(image, `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${width}" cy="${height}"/><wp:docPr id="${id}" name="Image ${id}" descr="${xml(image.alt || '')}"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${id}" name="Image ${id}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${width}" cy="${height}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`);
         } finally { bitmap.close(); }
       } catch {
         missingImages++;
-        imageRuns.set(image, run(`[图片：${image.alt || image.getAttribute('src') || '无法读取'}]`));
+        const source = image.getAttribute('src') || '';
+        const label = image.alt || (/^file:/i.test(source) ? '' : source);
+        imageRuns.set(image, run(`[图片：${label || '无法读取'}]`));
       }
     }
 
@@ -224,15 +224,20 @@
             flush();
           }
         } else if (tag === 'TABLE') {
-          const rows = [...node.rows];
-          const columns = Math.max(1, ...rows.map((row) => row.cells.length));
-          output += `<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:tblBorders>${['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map((edge) => `<w:${edge} w:val="single" w:sz="4" w:color="D1D9E0"/>`).join('')}</w:tblBorders></w:tblPr><w:tblGrid>${'<w:gridCol w:w="2400"/>'.repeat(columns)}</w:tblGrid>`;
+          const { rows, columns, columnWidth, padding } = tables.get(node);
+          const borders = ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map((edge) => `<w:${edge} w:val="single" w:sz="4" w:color="D1D9E0"/>`).join('');
+          output += `<w:tbl><w:tblPr><w:tblW w:w="${columnWidth * columns}" w:type="dxa"/>` +
+            `<w:tblBorders>${borders}</w:tblBorders><w:tblLayout w:type="fixed"/>` +
+            `<w:tblCellMar><w:left w:w="${padding}" w:type="dxa"/><w:right w:w="${padding}" w:type="dxa"/></w:tblCellMar></w:tblPr>` +
+            `<w:tblGrid>${`<w:gridCol w:w="${columnWidth}"/>`.repeat(columns)}</w:tblGrid>`;
           for (const row of rows) {
             output += '<w:tr>';
             for (const cell of row.cells) {
               const align = cell.getAttribute('align');
-              const props = ['left', 'center', 'right'].includes(align) ? `<w:jc w:val="${align}"/>` : '';
-              output += `<w:tc><w:tcPr><w:tcW w:w="${Math.floor(5000 / columns)}" w:type="pct"/>${cell.tagName === 'TH' ? '<w:shd w:fill="F6F8FA"/>' : ''}</w:tcPr>${paragraph(inline(cell, cell.tagName === 'TH' ? '<w:b/>' : ''), props)}</w:tc>`;
+              const isHeader = cell.tagName === 'TH';
+              const alignment = ['left', 'center', 'right'].includes(align) ? `<w:jc w:val="${align}"/>` : '';
+              const props = `<w:wordWrap w:val="0"/>${alignment}`;
+              output += `<w:tc><w:tcPr><w:tcW w:w="${columnWidth}" w:type="dxa"/>${isHeader ? '<w:shd w:fill="F6F8FA"/>' : ''}</w:tcPr>${paragraph(inline(cell, isHeader ? '<w:b/>' : ''), props)}</w:tc>`;
             }
             output += '</w:tr>';
           }
@@ -258,7 +263,7 @@
       ['[Content_Types].xml', `${XML}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/>${['document', 'styles', 'numbering'].map((part) => `<Override PartName="/word/${part}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${part === 'document' ? 'document.main' : part}+xml"/>`).join('')}</Types>`],
       ['_rels/.rels', `${XML}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${R}/officeDocument" Target="word/document.xml"/></Relationships>`],
       ['word/_rels/document.xml.rels', `${XML}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${relations.join('')}</Relationships>`],
-      ['word/document.xml', `${XML}<w:document xmlns:w="${W}" xmlns:r="${R}" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body>${body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/></w:sectPr></w:body></w:document>`],
+      ['word/document.xml', `${XML}<w:document xmlns:w="${W}" xmlns:r="${R}" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body>${body}<w:sectPr><w:pgSz w:w="${WORD_PAGE_WIDTH}" w:h="16838"/><w:pgMar w:top="${WORD_PAGE_MARGIN}" w:right="${WORD_PAGE_MARGIN}" w:bottom="${WORD_PAGE_MARGIN}" w:left="${WORD_PAGE_MARGIN}"/></w:sectPr></w:body></w:document>`],
       ['word/numbering.xml', `${XML}<w:numbering xmlns:w="${W}">${numbering}</w:numbering>`],
       ['word/styles.xml', `${XML}<w:styles xmlns:w="${W}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Microsoft YaHei"/><w:sz w:val="22"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="276" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>${[1, 2, 3, 4, 5, 6].map((level) => `<w:style w:type="paragraph" w:styleId="Heading${level}"><w:name w:val="heading ${level}"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:pPr><w:keepNext/><w:spacing w:before="280" w:after="160"/><w:outlineLvl w:val="${level - 1}"/></w:pPr><w:rPr><w:b/><w:sz w:val="${[40, 32, 28, 26, 24, 22][level - 1]}"/></w:rPr></w:style>`).join('')}</w:styles>`],
     );
@@ -272,7 +277,7 @@
     root.querySelectorAll('.mdp-code-head, .mdp-task-box').forEach((node) => node.remove());
     const { missingDiagrams } = await globalThis.MDPReview.prepareExport(root);
     const { generate } = await import(chrome.runtime.getURL('pdf-export.js'));
-    const result = await generate(root, name, options, readImage);
+    const result = await generate(root, name, options, globalThis.MDPReadImage);
     download(result.blob, filename(name, 'pdf'));
     return { missingImages: result.missingImages, missingDiagrams };
   }

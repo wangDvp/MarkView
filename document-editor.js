@@ -192,6 +192,17 @@
       if (!current || saving || authorizing) return;
       const target = current;
       const snapshot = text();
+      const wasEditing = editing;
+      const completeSave = (message) => {
+        if (current !== target) return;
+        target.savedText = snapshot;
+        notify(message);
+        // Keep a newer draft open if the user typed while the write was pending.
+        if (wasEditing && editing && !dirty() && render()) {
+          editing = false;
+          if (textarea.matches(':focus')) buttons.edit.focus({ preventScroll: true });
+        }
+      };
       saving = true;
       update();
       let writable;
@@ -204,8 +215,7 @@
         }
         if (!saveAs && target.nativeFile && !target.handle) {
           await target.nativeFile.save(data);
-          if (current === target) target.savedText = snapshot;
-          notify('已保存到原文件。');
+          completeSave('已保存到原文件。');
           return;
         }
         let handle = saveAs ? null : target.handle;
@@ -236,18 +246,16 @@
         await writable.write(data);
         await writable.close();
         writable = null;
-        if (current === target) {
-          target.handle = handle;
-          target.nativeFile = null;
-          target.localFile = true;
-          target.writeAuthorized = true;
-          target.savedText = snapshot;
-          target.name = handle.name;
-          const file = await handle.getFile().catch(() => null);
-          target.version = file ? { lastModified: file.lastModified, size: file.size } : null;
-          onName(handle.name);
-        }
-        notify('已保存到文件。');
+        const file = await handle.getFile().catch(() => null);
+        if (current !== target) return;
+        target.handle = handle;
+        target.nativeFile = null;
+        target.localFile = true;
+        target.writeAuthorized = true;
+        target.name = handle.name;
+        target.version = file ? { lastModified: file.lastModified, size: file.size } : null;
+        onName(handle.name);
+        completeSave('已保存到文件。');
       } catch (error) {
         if (writable) await writable.abort().catch(() => {});
         if (error?.name !== 'AbortError') notify(error.userMessage || '保存失败，请检查文件写入权限后重试；编辑内容仍保留。');
